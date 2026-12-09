@@ -6,7 +6,7 @@
  */
 
 import { fail, object, readText } from "./response";
-import { boundedFetch } from "./deadline";
+import { beforeDeadline, boundedFetch } from "./deadline";
 
 const TOKEN_URL = "https://icdaccessmanagement.who.int/connect/token";
 const ICD11_BASE = "https://id.who.int/icd";
@@ -16,37 +16,21 @@ export interface Icd11Env {
     ICD11_CLIENT_SECRET?: string;
 }
 
-// Module-level token cache
+// Module-level token cache & single-flight refresh state
 let cachedToken: string | null = null;
 let tokenExpiresAt = 0;
 let cachedClientId: string | undefined;
 let cachedClientSecret: string | undefined;
+let inflightTokenPromise: Promise<string> | null = null;
+let inflightClientId: string | undefined;
+let inflightClientSecret: string | undefined;
 const responseTokens = new WeakMap<Response, string[]>();
 
-/**
- * Fetch an OAuth 2.0 access token using client credentials grant.
- * Caches the token until 60 seconds before expiry.
- */
-async function getAccessToken(env: Icd11Env, signal: AbortSignal): Promise<string> {
-    // Without this guard WHO answers an empty client_id with a bare
-    // 400 {"error":"invalid_client"}, which reads like a rejected key rather
-    // than a Worker that was never given one.
-    if (!env.ICD11_CLIENT_ID || !env.ICD11_CLIENT_SECRET) {
-        throw new Error(
-            "ICD11_CLIENT_ID / ICD11_CLIENT_SECRET are not set on this Worker, so the gated " +
-                "WHO ICD-11 API cannot be called. Register free at " +
-                "https://icd.who.int/icdapi/Account/Register and set both with 'wrangler secret put'.",
-        );
-    }
-
+async function fetchAccessToken(clientId: string, clientSecret: string, signal: AbortSignal): Promise<string> {
     const now = Date.now();
-    if (cachedToken && now < tokenExpiresAt && cachedClientId === env.ICD11_CLIENT_ID && cachedClientSecret === env.ICD11_CLIENT_SECRET) {
-        return cachedToken;
-    }
-
     const body = new URLSearchParams({
-        client_id: env.ICD11_CLIENT_ID,
-        client_secret: env.ICD11_CLIENT_SECRET,
+        client_id: clientId,
+        client_secret: clientSecret,
         scope: "icdapi_access",
         grant_type: "client_credentials",
     });
@@ -71,12 +55,62 @@ async function getAccessToken(env: Icd11Env, signal: AbortSignal): Promise<strin
     catch { fail("WHO returned an invalid OAuth token response", 502); }
     if (typeof data.access_token !== "string" || !data.access_token || /\s/.test(data.access_token) || typeof data.expires_in !== "number" || !Number.isFinite(data.expires_in) || data.expires_in <= 0) fail("WHO returned invalid OAuth token fields", 502);
     cachedToken = data.access_token;
-    cachedClientId = env.ICD11_CLIENT_ID;
-    cachedClientSecret = env.ICD11_CLIENT_SECRET;
+    cachedClientId = clientId;
+    cachedClientSecret = clientSecret;
     // Expire 60 seconds early to avoid edge-case failures
     tokenExpiresAt = now + (data.expires_in - 60) * 1000;
 
     return cachedToken;
+}
+
+/**
+ * Fetch an OAuth 2.0 access token using client credentials grant.
+ * Caches the token until 60 seconds before expiry and deduplicates concurrent
+ * refreshes for the same credentials via a single-flight promise.
+ */
+async function getAccessToken(env: Icd11Env, signal: AbortSignal): Promise<string> {
+    // Without this guard WHO answers an empty client_id with a bare
+    // 400 {"error":"invalid_client"}, which reads like a rejected key rather
+    // than a Worker that was never given one.
+    if (!env.ICD11_CLIENT_ID || !env.ICD11_CLIENT_SECRET) {
+        throw new Error(
+            "ICD11_CLIENT_ID / ICD11_CLIENT_SECRET are not set on this Worker, so the gated " +
+                "WHO ICD-11 API cannot be called. Register free at " +
+                "https://icd.who.int/icdapi/Account/Register and set both with 'wrangler secret put'.",
+        );
+    }
+
+    if (signal.aborted) {
+        fail("WHO request timed out or was cancelled", 502);
+    }
+
+    const clientId = env.ICD11_CLIENT_ID;
+    const clientSecret = env.ICD11_CLIENT_SECRET;
+    const now = Date.now();
+    if (cachedToken && now < tokenExpiresAt && cachedClientId === clientId && cachedClientSecret === clientSecret) {
+        return cachedToken;
+    }
+
+    let pending: Promise<string>;
+    if (inflightTokenPromise && inflightClientId === clientId && inflightClientSecret === clientSecret) {
+        pending = inflightTokenPromise;
+    } else {
+        const promise = fetchAccessToken(clientId, clientSecret, AbortSignal.timeout(45_000));
+        inflightTokenPromise = promise;
+        inflightClientId = clientId;
+        inflightClientSecret = clientSecret;
+        pending = promise;
+        const clearInflight = () => {
+            if (inflightTokenPromise === promise) {
+                inflightTokenPromise = null;
+                inflightClientId = undefined;
+                inflightClientSecret = undefined;
+            }
+        };
+        void promise.then(clearInflight, clearInflight);
+    }
+
+    return beforeDeadline(pending, signal);
 }
 
 /**
@@ -136,11 +170,15 @@ async function authorizedFetch(url: string, env: Icd11Env, init?: RequestInit): 
         redirect: "manual",
     });
 
-    // If 401, token may have been invalidated — retry once with fresh token
+    // If 401, token may have been invalidated — retry once with fresh token.
+    // Guard invalidation with CAS so a stale 401 from an older token cannot
+    // wipe a newer token already refreshed by another in-flight request.
     if (response.status === 401) {
         void response.body?.cancel().catch(() => undefined);
-        cachedToken = null;
-        tokenExpiresAt = 0;
+        if (cachedToken === token) {
+            cachedToken = null;
+            tokenExpiresAt = 0;
+        }
         const freshToken = await getAccessToken(env, signal);
         const retryHeaders: Record<string, string> = {
             ...headers,

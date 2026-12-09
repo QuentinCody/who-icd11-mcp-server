@@ -8,9 +8,17 @@
  * synonyms, inclusion/exclusion notes or postcoordination.
  */
 
-import { restFetch } from "@bio-mcp/shared/http/rest-fetch";
+import { registerRateLimitPolicy, restFetch } from "@bio-mcp/shared/http/rest-fetch";
 
 const NLM_BASE = "https://clinicaltables.nlm.nih.gov/api/icd11_codes/v3";
+export const NLM_RATE_LIMIT_KEY = "nlm-clinical-tables";
+/** Polite ceiling for NLM Clinical Tables (~3 req/s). */
+export const NLM_MIN_INTERVAL_MS = 350;
+
+registerRateLimitPolicy({
+    key: NLM_RATE_LIMIT_KEY,
+    minIntervalMs: NLM_MIN_INTERVAL_MS,
+});
 
 export interface NlmHit {
     code: string;
@@ -67,7 +75,7 @@ export async function nlmSearch(
         timeout: 8_000,
         deadlineMs: 20_000,
         retries: 2,
-        rateLimitKey: "nlm-clinical-tables",
+        rateLimitKey: NLM_RATE_LIMIT_KEY,
     });
     const requestUrl = response.url || `${NLM_BASE}/search`;
     if (!response.ok) {
